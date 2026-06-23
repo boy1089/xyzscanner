@@ -94,6 +94,17 @@ $$F_{pwm} = \frac{F_{CPU}}{Prescaler \times (TOP + 1)}$$
 
 ---
 
+## GUI 스캔 디버깅
+
+`scanner_gui/scanner_gui.py`는 스캔 중 이미지 플롯과 함께 각 라인의 수치 정보를 보여줍니다.
+
+- 현재 라인 / 전체 라인 수
+- 라인 샘플 수
+- 라인 최소 / 평균 / 최대값
+- 최신 라인의 원시 Z 값 목록
+
+---
+
 ## VS Code 개발 환경 설정
 
 1. [Arduino extension for VS Code](https://marketplace.visualstudio.com/items?itemName=vsciot-vscode.vscode-arduino) 설치
