@@ -4,7 +4,8 @@ XYZ Scanner GUI
 Python + tkinter + matplotlib + pyserial
 
 - 좌측 패널: 시리얼 연결 / 스캔 파라미터 / PI 파라미터 / 제어 버튼
-- 우측 패널: 실시간 이미지 (라인별 업데이트)
+- 중앙 패널: 실시간 이미지 + 라인별 수치/원시값 표시
+- 우측 패널: XY 센서 시그널 (A2/A3) 실시간 파형 + 현재값 레이블
 
 아두이노 프로토콜:
   PC → MCU :  SCAN:<xmin>,<xmax>,<ymin>,<ymax>,<pts>,<lines>,<ms>
@@ -12,6 +13,7 @@ Python + tkinter + matplotlib + pyserial
               PI:<kp>,<ki>,<setpoint>
   MCU → PC :  LINE:<y_idx>:<v0>,<v1>,...,<vN>
               SCAN_DONE
+              XY=<a2_val>,<a3_val>
 """
 
 import tkinter as tk
@@ -113,6 +115,12 @@ class MainApp(tk.Tk):
 
         self._scanning = False
 
+        # XY 센서 시그널 버퍼 (A2=X, A3=Y)
+        self._xy_buf_size = 300
+        self._xy_x = np.full(self._xy_buf_size, np.nan)
+        self._xy_y = np.full(self._xy_buf_size, np.nan)
+        self._xy_ptr = 0
+
         self._build_ui()
         self._refresh_ports()
         self._poll_queue()   # 주기적 큐 폴링 시작
@@ -120,6 +128,7 @@ class MainApp(tk.Tk):
     # ── UI 빌드 ───────────────────────────────────────────────────────────────
     def _build_ui(self) -> None:
         self.columnconfigure(1, weight=1)
+        self.columnconfigure(2, weight=0)
         self.rowconfigure(0, weight=1)
 
         ctrl = ttk.Frame(self, padding=8)
@@ -128,7 +137,14 @@ class MainApp(tk.Tk):
         img_frame = ttk.Frame(self, padding=4)
         img_frame.grid(row=0, column=1, sticky="nsew")
         img_frame.rowconfigure(0, weight=1)
+        img_frame.rowconfigure(1, weight=0)
+        img_frame.rowconfigure(2, weight=0)
         img_frame.columnconfigure(0, weight=1)
+
+        xy_frame = ttk.Frame(self, padding=4)
+        xy_frame.grid(row=0, column=2, sticky="nsew")
+        xy_frame.rowconfigure(1, weight=1)
+        xy_frame.columnconfigure(0, weight=1)
 
         self._build_serial_section(ctrl)
         ttk.Separator(ctrl, orient='horizontal').pack(fill='x', pady=6)
@@ -143,6 +159,7 @@ class MainApp(tk.Tk):
                   wraplength=220).pack(anchor='w', pady=(6, 0))
 
         self._build_image_panel(img_frame)
+        self._build_xy_panel(xy_frame)
 
     # ── 시리얼 섹션 ───────────────────────────────────────────────────────────
     def _build_serial_section(self, parent) -> None:
@@ -240,6 +257,97 @@ class MainApp(tk.Tk):
         ttk.Label(parent, textvariable=self._progress_var).grid(
             row=1, column=0, sticky='w')
 
+        telemetry = ttk.LabelFrame(parent, text="Scan Telemetry", padding=6)
+        telemetry.grid(row=2, column=0, sticky='nsew', pady=(6, 0))
+        telemetry.columnconfigure(1, weight=1)
+
+        self._telemetry_vars: dict[str, tk.StringVar] = {}
+        for row, (label, key) in enumerate([
+            ("Line", "line"),
+            ("Samples", "samples"),
+            ("Min / Mean / Max", "stats"),
+        ]):
+            ttk.Label(telemetry, text=label + ":").grid(row=row, column=0, sticky='w', padx=(0, 8), pady=1)
+            var = tk.StringVar(value="—")
+            self._telemetry_vars[key] = var
+            ttk.Label(telemetry, textvariable=var).grid(row=row, column=1, sticky='w', pady=1)
+
+        ttk.Label(telemetry, text="Raw values:").grid(row=3, column=0, sticky='nw', padx=(0, 8), pady=(6, 0))
+        raw_frame = ttk.Frame(telemetry)
+        raw_frame.grid(row=3, column=1, sticky='nsew', pady=(6, 0))
+        raw_frame.rowconfigure(0, weight=1)
+        raw_frame.columnconfigure(0, weight=1)
+
+        self._line_values_text = tk.Text(raw_frame, height=8, width=48, wrap='none')
+        y_scroll = ttk.Scrollbar(raw_frame, orient='vertical', command=self._line_values_text.yview)
+        x_scroll = ttk.Scrollbar(raw_frame, orient='horizontal', command=self._line_values_text.xview)
+        self._line_values_text.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+        self._line_values_text.grid(row=0, column=0, sticky='nsew')
+        y_scroll.grid(row=0, column=1, sticky='ns')
+        x_scroll.grid(row=1, column=0, sticky='ew')
+        self._set_text_widget(self._line_values_text, "Waiting for scan data...")
+
+    # ── XY 센서 패널 ──────────────────────────────────────────────────────────
+    def _build_xy_panel(self, parent) -> None:
+        ttk.Label(parent, text="XY Sensor Signals",
+                  font=('', 10, 'bold')).grid(row=0, column=0, sticky='w', pady=(0, 4))
+
+        # 현재값 레이블
+        val_frame = ttk.LabelFrame(parent, text="Current Values", padding=6)
+        val_frame.grid(row=1, column=0, sticky='ew', pady=(0, 6))
+        val_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(val_frame, text="X  (A2):").grid(row=0, column=0, sticky='w', padx=(0, 8))
+        self._xy_x_var = tk.StringVar(value="—")
+        ttk.Label(val_frame, textvariable=self._xy_x_var,
+                  font=('Courier', 12, 'bold'), foreground='#1f77b4',
+                  width=6, anchor='e').grid(row=0, column=1, sticky='e')
+
+        ttk.Label(val_frame, text="Y  (A3):").grid(row=1, column=0, sticky='w', padx=(0, 8))
+        self._xy_y_var = tk.StringVar(value="—")
+        ttk.Label(val_frame, textvariable=self._xy_y_var,
+                  font=('Courier', 12, 'bold'), foreground='#ff7f0e',
+                  width=6, anchor='e').grid(row=1, column=1, sticky='e')
+
+        # 실시간 파형 플롯
+        self._xy_fig, self._xy_ax = plt.subplots(figsize=(3.5, 4), dpi=90)
+        self._xy_fig.subplots_adjust(left=0.15, right=0.97, top=0.92, bottom=0.12)
+
+        x_idx = np.arange(self._xy_buf_size)
+        self._xy_line_x, = self._xy_ax.plot(x_idx, self._xy_x, color='#1f77b4', lw=1.2,
+                                             label='X (A2)')
+        self._xy_line_y, = self._xy_ax.plot(x_idx, self._xy_y, color='#ff7f0e', lw=1.2,
+                                             label='Y (A3)')
+        self._xy_ax.set_xlim(0, self._xy_buf_size - 1)
+        self._xy_ax.set_ylim(0, 1023)
+        self._xy_ax.set_xlabel("Sample")
+        self._xy_ax.set_ylabel("ADC value (0–1023)")
+        self._xy_ax.set_title("XY Sensor (A2 / A3)")
+        self._xy_ax.legend(loc='upper right', fontsize=8)
+        self._xy_ax.yaxis.set_major_locator(plt.MaxNLocator(6))
+
+        self._xy_canvas = FigureCanvasTkAgg(self._xy_fig, master=parent)
+        self._xy_canvas.get_tk_widget().grid(row=2, column=0, sticky='nsew')
+        parent.rowconfigure(2, weight=1)
+
+    # ── XY 센서 데이터 업데이트 ───────────────────────────────────────────────
+    def _update_xy(self, a2: int, a3: int) -> None:
+        self._xy_x[self._xy_ptr] = a2
+        self._xy_y[self._xy_ptr] = a3
+        self._xy_ptr = (self._xy_ptr + 1) % self._xy_buf_size
+
+        # 링 버퍼를 시간 순서대로 재정렬해 플롯
+        p = self._xy_ptr
+        ordered_x = np.concatenate((self._xy_x[p:], self._xy_x[:p]))
+        ordered_y = np.concatenate((self._xy_y[p:], self._xy_y[:p]))
+
+        self._xy_line_x.set_ydata(ordered_x)
+        self._xy_line_y.set_ydata(ordered_y)
+        self._xy_canvas.draw_idle()
+
+        self._xy_x_var.set(str(a2))
+        self._xy_y_var.set(str(a3))
+
     # ── 포트 새로고침 ─────────────────────────────────────────────────────────
     def _refresh_ports(self) -> None:
         ports = [p.device for p in serial.tools.list_ports.comports()]
@@ -324,6 +432,10 @@ class MainApp(tk.Tk):
         self._stop_btn.config(state='normal')
         self._set_status("Scanning…")
         self._progress_var.set(f"0 / {n_ln} lines")
+        self._telemetry_vars["line"].set("0 / {0}".format(n_ln))
+        self._telemetry_vars["samples"].set(f"0 / {n_pts}")
+        self._telemetry_vars["stats"].set("—")
+        self._set_text_widget(self._line_values_text, "Waiting for scan data...")
 
     # ── 스캔 중지 ─────────────────────────────────────────────────────────────
     def _stop_scan(self) -> None:
@@ -361,11 +473,22 @@ class MainApp(tk.Tk):
             self._stop_btn.config(state='disabled')
             self._set_status("Scan complete")
             self._progress_var.set(f"{self._n_lines} / {self._n_lines} lines  ✓")
+            self._telemetry_vars["line"].set(f"{self._n_lines} / {self._n_lines}")
             return
 
         # ── A1=<val> ──────────────────────────────────────────────────────────
         if msg.startswith("A1="):
             self._set_status(f"A1 = {msg[3:]}")
+            return
+
+        # ── XY=<a2>,<a3>  (XY 센서 시그널) ──────────────────────────────────
+        if msg.startswith("XY="):
+            parts = msg[3:].split(',')
+            if len(parts) == 2:
+                try:
+                    self._update_xy(int(parts[0]), int(parts[1]))
+                except ValueError:
+                    pass
             return
 
         # 기타 메시지 (OK / ERR)
@@ -388,6 +511,8 @@ class MainApp(tk.Tk):
             return
         if y_idx < 0 or y_idx >= self._n_lines:
             return
+        if vals.size == 0:
+            return
 
         # n_pts 크기에 맞게 자르거나 패딩
         n = min(len(vals), self._n_pts)
@@ -405,10 +530,26 @@ class MainApp(tk.Tk):
         self._canvas.draw_idle()
 
         self._progress_var.set(f"{y_idx + 1} / {self._n_lines} lines")
+        self._telemetry_vars["line"].set(f"{y_idx + 1} / {self._n_lines}")
+        self._telemetry_vars["samples"].set(f"{n} / {self._n_pts}")
+        self._telemetry_vars["stats"].set(
+            f"{int(vals.min())} / {vals.mean():.2f} / {int(vals.max())}"
+        )
+        preview = ", ".join(str(int(v)) for v in vals[:self._n_pts])
+        self._set_text_widget(
+            self._line_values_text,
+            f"LINE {y_idx} ({n} pts)\n{preview}"
+        )
 
     # ── 상태 표시 ─────────────────────────────────────────────────────────────
     def _set_status(self, text: str) -> None:
         self._status_var.set(text)
+
+    def _set_text_widget(self, widget: tk.Text, text: str) -> None:
+        widget.configure(state='normal')
+        widget.delete("1.0", tk.END)
+        widget.insert("1.0", text)
+        widget.configure(state='disabled')
 
     # ── 종료 처리 ─────────────────────────────────────────────────────────────
     def on_closing(self) -> None:
