@@ -5,7 +5,7 @@
  * A1  : 광전류/광강도 아날로그 입력  → Z PI 피드백
  *
  * PWM 주파수:
- *   X / Y  (Timer1, 핀 9/10) : 25 kHz
+ *   X / Y  (Timer1, 핀 9/10) : 50 kHz
  *   Z      (Timer2, 핀 3)    : 62.5 kHz
  *
  * ── 시리얼 프로토콜 (115200 baud) ──────────────────────────────────────────
@@ -65,7 +65,7 @@ static const uint8_t Z_IN2  = 8;
 static const uint8_t FEEDBACK_IN = A1;   // Z PI 피드백 (광전류)
 static const uint8_t XY_X_IN    = A2;   // X 센서 아날로그 입력
 static const uint8_t XY_Y_IN    = A3;   // Y 센서 아날로그 입력
-static const uint16_t TIMER1_TOP = 639;  // → 25 kHz
+static const uint16_t TIMER1_TOP = 319;  // → 50 kHz
 
 // ── 상태 열거형 ───────────────────────────────────────────────────────────────
 

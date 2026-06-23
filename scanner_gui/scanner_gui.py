@@ -11,7 +11,7 @@ Python + tkinter + matplotlib + pyserial
   PC → MCU :  SCAN:<xmin>,<xmax>,<ymin>,<ymax>,<pts>,<lines>,<ms>
               STOP
               PI:<kp>,<ki>,<setpoint>
-  MCU → PC :  LINE:<y_idx>:<v0>,...,<vN>|A2:<a2_0>,...,<a2_N>|A3:<a3_0>,...,<a3_N>
+  MCU → PC :  LINE:<y_idx>:<v0>,<v1>,...,<vN>
               SCAN_DONE
               XY=<a2_val>,<a3_val>
 """
@@ -23,8 +23,9 @@ import queue
 import numpy as np
 import matplotlib
 matplotlib.use("TkAgg")
-from matplotlib.figure import Figure
+import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import matplotlib.colorbar
 import serial
 import serial.tools.list_ports
 import time
@@ -109,16 +110,10 @@ class MainApp(tk.Tk):
         self._serial = SerialManager(self._rx_q)
 
         self._image_data:  np.ndarray | None = None
-        self._sensor_a2_data: np.ndarray | None = None
-        self._sensor_a3_data: np.ndarray | None = None
         self._n_pts:   int = 128
         self._n_lines: int = 128
 
         self._scanning = False
-        self._running  = True
-        self._mode_var = tk.StringVar(value="PI")   # "PI" or "RAW"
-
-        self._poll_after_id: str | None = None
 
         # XY 센서 시그널 버퍼 (A2=X, A3=Y)
         self._xy_buf_size = 300
@@ -130,8 +125,7 @@ class MainApp(tk.Tk):
 
         self._build_ui()
         self._refresh_ports()
-        self.after(self.POLL_INTERVAL_MS, self._poll_queue)  # mainloop 시작 후 폴링
-        self._mode_var.trace_add('write', lambda *_: self._send_mode())
+        self._poll_queue()   # 주기적 큐 폴링 시작
 
     # ── UI 빌드 ───────────────────────────────────────────────────────────────
     def _build_ui(self) -> None:
@@ -213,15 +207,6 @@ class MainApp(tk.Tk):
     def _build_pi_section(self, parent) -> None:
         ttk.Label(parent, text="PI Controller (Z)", font=('', 10, 'bold')).pack(anchor='w')
 
-        # ─ 모드 선택 ──────────────────────────────────────────────────────
-        mode_row = ttk.Frame(parent)
-        mode_row.pack(fill='x', pady=(2, 4))
-        ttk.Label(mode_row, text="Mode:", width=8, anchor='w').pack(side='left')
-        ttk.Radiobutton(mode_row, text="PI (Z output)",
-                        variable=self._mode_var, value="PI").pack(side='left')
-        ttk.Radiobutton(mode_row, text="Raw A1",
-                        variable=self._mode_var, value="RAW").pack(side='left', padx=(8, 0))
-
         pi_fields = [
             ("Kp",           "kp",       "1.0"),
             ("Ki",           "ki",       "0.01"),
@@ -239,18 +224,6 @@ class MainApp(tk.Tk):
         ttk.Button(parent, text="Update PI",
                    command=self._send_pi).pack(fill='x', pady=3)
 
-    # ── 모드 전송 ─────────────────────────────────────────────────────────────────
-    def _send_mode(self) -> None:
-        mode = self._mode_var.get()
-        if mode == "RAW":
-            self._scan_cbar.set_label("A1 (ADC 0-1023)")
-            self._scan_im.set_clim(0, 1023)
-        else:
-            self._scan_cbar.set_label("Z power (%)")
-            self._scan_im.set_clim(-100, 100)
-        self._canvas.draw_idle()
-        self._serial.send(f"MODE:{mode}")
-
     # ── 제어 버튼 ─────────────────────────────────────────────────────────────
     def _build_control_buttons(self, parent) -> None:
         self._start_btn = ttk.Button(parent, text="▶  START SCAN",
@@ -263,46 +236,21 @@ class MainApp(tk.Tk):
 
     # ── 이미지 패널 ───────────────────────────────────────────────────────────
     def _build_image_panel(self, parent) -> None:
-        self._fig = Figure(figsize=(13, 4), dpi=100)
-        self._fig.subplots_adjust(left=0.05, right=0.98, top=0.92, bottom=0.12, wspace=0.35)
-        axes = self._fig.subplots(1, 3)
-        self._scan_ax, self._a2_ax, self._a3_ax = axes
+        self._fig, self._ax = plt.subplots(figsize=(5, 5), dpi=100)
+        self._fig.subplots_adjust(left=0.1, right=0.88, top=0.95, bottom=0.08)
 
+        # 빈 초기 이미지
         blank = np.full((128, 128), np.nan)
-        extent = [-100, 100, 100, -100]
-
-        self._scan_im = self._scan_ax.imshow(
-            blank, origin='upper', aspect='equal',
-            extent=extent, cmap='hot', vmin=-100, vmax=100,
+        self._im = self._ax.imshow(
+            blank, origin='upper', aspect='auto',
+            cmap='hot', vmin=-100, vmax=100,
             interpolation='nearest'
         )
-        self._scan_cbar = self._fig.colorbar(self._scan_im, ax=self._scan_ax, fraction=0.046, pad=0.04)
-        self._scan_cbar.set_label("Z power (%)")
-        self._scan_ax.set_xlabel("X (%)")
-        self._scan_ax.set_ylabel("Y (%)")
-        self._scan_ax.set_title("Scan")
-
-        self._a2_im = self._a2_ax.imshow(
-            blank, origin='upper', aspect='equal',
-            extent=extent, cmap='viridis', vmin=0, vmax=1023,
-            interpolation='nearest'
-        )
-        self._a2_cbar = self._fig.colorbar(self._a2_im, ax=self._a2_ax, fraction=0.046, pad=0.04)
-        self._a2_cbar.set_label("A2 (ADC)")
-        self._a2_ax.set_xlabel("X (%)")
-        self._a2_ax.set_ylabel("Y (%)")
-        self._a2_ax.set_title("Sensor A2")
-
-        self._a3_im = self._a3_ax.imshow(
-            blank, origin='upper', aspect='equal',
-            extent=extent, cmap='viridis', vmin=0, vmax=1023,
-            interpolation='nearest'
-        )
-        self._a3_cbar = self._fig.colorbar(self._a3_im, ax=self._a3_ax, fraction=0.046, pad=0.04)
-        self._a3_cbar.set_label("A3 (ADC)")
-        self._a3_ax.set_xlabel("X (%)")
-        self._a3_ax.set_ylabel("Y (%)")
-        self._a3_ax.set_title("Sensor A3")
+        self._cbar = self._fig.colorbar(self._im, ax=self._ax, fraction=0.046, pad=0.04)
+        self._cbar.set_label("Z power (%)")
+        self._ax.set_xlabel("X (pts)")
+        self._ax.set_ylabel("Y (line)")
+        self._ax.set_title("Topography")
 
         self._canvas = FigureCanvasTkAgg(self._fig, master=parent)
         self._canvas.get_tk_widget().grid(row=0, column=0, sticky='nsew')
@@ -364,9 +312,8 @@ class MainApp(tk.Tk):
                   width=6, anchor='e').grid(row=1, column=1, sticky='e')
 
         # 실시간 파형 플롯
-        self._xy_fig = Figure(figsize=(3.5, 4), dpi=90)
+        self._xy_fig, self._xy_ax = plt.subplots(figsize=(3.5, 4), dpi=90)
         self._xy_fig.subplots_adjust(left=0.15, right=0.97, top=0.92, bottom=0.12)
-        self._xy_ax = self._xy_fig.add_subplot(111)
 
         x_idx = np.arange(self._xy_buf_size)
         self._xy_line_x, = self._xy_ax.plot(x_idx, self._xy_x, color='#1f77b4', lw=1.2,
@@ -379,8 +326,7 @@ class MainApp(tk.Tk):
         self._xy_ax.set_ylabel("ADC value (0–1023)")
         self._xy_ax.set_title("XY Sensor (A2 / A3)")
         self._xy_ax.legend(loc='upper right', fontsize=8)
-        from matplotlib.ticker import MaxNLocator
-        self._xy_ax.yaxis.set_major_locator(MaxNLocator(6))
+        self._xy_ax.yaxis.set_major_locator(plt.MaxNLocator(6))
 
         self._xy_canvas = FigureCanvasTkAgg(self._xy_fig, master=parent)
         self._xy_canvas.get_tk_widget().grid(row=2, column=0, sticky='nsew')
@@ -473,25 +419,13 @@ class MainApp(tk.Tk):
 
         self._n_pts   = n_pts
         self._n_lines = n_ln
-        self._xmin, self._xmax = xmin, xmax
-        self._ymin, self._ymax = ymin, ymax
 
-        # 이미지 버퍼 초기화 (extent를 실제 스캔 범위로 설정, x/y 동일 스케일)
+        # 이미지 버퍼 초기화
         self._image_data = np.full((n_ln, n_pts), np.nan)
-        self._sensor_a2_data = np.full((n_ln, n_pts), np.nan)
-        self._sensor_a3_data = np.full((n_ln, n_pts), np.nan)
-        for im in (self._scan_im, self._a2_im, self._a3_im):
-            im.set_extent([xmin, xmax, ymax, ymin])
-        self._scan_ax.set_xlim(xmin, xmax)
-        self._scan_ax.set_ylim(ymax, ymin)
-        self._a2_ax.set_xlim(xmin, xmax)
-        self._a2_ax.set_ylim(ymax, ymin)
-        self._a3_ax.set_xlim(xmin, xmax)
-        self._a3_ax.set_ylim(ymax, ymin)
+        self._im.set_data(self._image_data)
+        self._im.set_extent([-0.5, n_pts - 0.5, n_ln - 0.5, -0.5])
         self._canvas.draw_idle()
 
-        # 모드 먼저 전송 후 스캔 시작
-        self._send_mode()
         cmd = f"SCAN:{xmin},{xmax},{ymin},{ymax},{n_pts},{n_ln},{lms}"
         self._serial.send(cmd)
 
@@ -515,8 +449,6 @@ class MainApp(tk.Tk):
 
     # ── 큐 폴링 (메인 스레드) ─────────────────────────────────────────────────
     def _poll_queue(self) -> None:
-        if not self._running:
-            return
         try:
             while True:
                 msg = self._rx_q.get_nowait()
@@ -524,14 +456,14 @@ class MainApp(tk.Tk):
         except queue.Empty:
             pass
         finally:
-            self.after(self.POLL_INTERVAL_MS, self._poll_queue)
+            self._poll_after_id = self.after(self.POLL_INTERVAL_MS, self._poll_queue)
 
     # ── 수신 메시지 처리 ──────────────────────────────────────────────────────
     def _handle_message(self, msg: str) -> None:
         if not msg:
             return
 
-        # ── LINE:<y_idx>:<v0>,...,<vN>|A2:<...>|A3:<...> ─────────────────────
+        # ── LINE:<y_idx>:<v0>,<v1>,...  ──────────────────────────────────────
         if msg.startswith("LINE:"):
             self._process_line(msg)
             return
@@ -568,11 +500,12 @@ class MainApp(tk.Tk):
 
     # ── LINE 데이터 처리 ──────────────────────────────────────────────────────
     def _process_line(self, msg: str) -> None:
-        # 형식: LINE:<y_idx>:<v0>,...,<vN>|A2:<...>|A3:<...>
+        # 형식: LINE:<y_idx>:<v0>,<v1>,...
         try:
             _, rest  = msg.split(':', 1)
-            y_str, payload = rest.split(':', 1)
+            y_str, vals_str = rest.split(':', 1)
             y_idx = int(y_str)
+            vals  = np.array([int(v) for v in vals_str.split(',')], dtype=np.float32)
         except (ValueError, IndexError):
             return
 
@@ -583,32 +516,19 @@ class MainApp(tk.Tk):
         if vals.size == 0:
             return
 
-        # 첫 번째 라인은 스캔 시작 직후 불안정한 데이터가 들어올 수 있으므로 표시하지 않음
-        if y_idx == 0:
-            return
+        # n_pts 크기에 맞게 자르거나 패딩
+        n = min(len(vals), self._n_pts)
+        self._image_data[y_idx, :n] = vals[:n]
 
-        segments = payload.split('|')
-        scan_vals = self._parse_segment(segments[0])
-        a2_vals = self._parse_prefixed_segment(segments[1:], "A2:")
-        a3_vals = self._parse_prefixed_segment(segments[1:], "A3:")
-
-        self._store_line(self._image_data, y_idx, scan_vals)
-        self._store_line(self._sensor_a2_data, y_idx, a2_vals, scale=4.0)
-        self._store_line(self._sensor_a3_data, y_idx, a3_vals, scale=4.0)
-
+        # 이미지 업데이트
         valid = self._image_data[~np.isnan(self._image_data)]
         if valid.size > 0:
             vmin, vmax = valid.min(), valid.max()
             if vmin == vmax:
-                vmin -= 1
-                vmax += 1
-            self._scan_im.set_clim(vmin, vmax)
+                vmin -= 1; vmax += 1
+            self._im.set_clim(vmin, vmax)
 
-        self._scan_im.set_data(self._image_data)
-        if self._sensor_a2_data is not None:
-            self._a2_im.set_data(self._sensor_a2_data)
-        if self._sensor_a3_data is not None:
-            self._a3_im.set_data(self._sensor_a3_data)
+        self._im.set_data(self._image_data)
         self._canvas.draw_idle()
 
         self._progress_var.set(f"{y_idx + 1} / {self._n_lines} lines")
@@ -623,24 +543,6 @@ class MainApp(tk.Tk):
             f"LINE {y_idx} ({n} pts)\n{preview}"
         )
 
-    def _parse_segment(self, segment: str) -> np.ndarray:
-        try:
-            return np.array([int(v) for v in segment.split(',')], dtype=np.float32)
-        except ValueError:
-            return np.array([], dtype=np.float32)
-
-    def _parse_prefixed_segment(self, segments: list[str], prefix: str) -> np.ndarray | None:
-        for segment in segments:
-            if segment.startswith(prefix):
-                return self._parse_segment(segment[len(prefix):])
-        return None
-
-    def _store_line(self, data: np.ndarray | None, y_idx: int, values: np.ndarray | None, scale: float = 1.0) -> None:
-        if data is None or values is None or values.size == 0:
-            return
-        n = min(len(values), self._n_pts)
-        data[y_idx, :n] = values[:n] * scale
-
     # ── 상태 표시 ─────────────────────────────────────────────────────────────
     def _set_status(self, text: str) -> None:
         self._status_var.set(text)
@@ -653,6 +555,8 @@ class MainApp(tk.Tk):
 
     # ── 종료 처리 ─────────────────────────────────────────────────────────────
     def on_closing(self) -> None:
+        if self._poll_after_id is not None:
+            self.after_cancel(self._poll_after_id)
         if self._scanning:
             self._serial.send("STOP")
         self._serial.disconnect()
