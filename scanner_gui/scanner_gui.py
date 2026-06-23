@@ -121,6 +121,8 @@ class MainApp(tk.Tk):
         self._xy_y = np.full(self._xy_buf_size, np.nan)
         self._xy_ptr = 0
 
+        self._poll_after_id = None
+
         self._build_ui()
         self._refresh_ports()
         self._poll_queue()   # 주기적 큐 폴링 시작
@@ -454,7 +456,7 @@ class MainApp(tk.Tk):
         except queue.Empty:
             pass
         finally:
-            self.after(self.POLL_INTERVAL_MS, self._poll_queue)
+            self._poll_after_id = self.after(self.POLL_INTERVAL_MS, self._poll_queue)
 
     # ── 수신 메시지 처리 ──────────────────────────────────────────────────────
     def _handle_message(self, msg: str) -> None:
@@ -553,6 +555,8 @@ class MainApp(tk.Tk):
 
     # ── 종료 처리 ─────────────────────────────────────────────────────────────
     def on_closing(self) -> None:
+        if self._poll_after_id is not None:
+            self.after_cancel(self._poll_after_id)
         if self._scanning:
             self._serial.send("STOP")
         self._serial.disconnect()
