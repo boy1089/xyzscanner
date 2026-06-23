@@ -29,8 +29,9 @@
  *       → A1 즉시 읽기 (단발)
  *
  * [Arduino → PC]
- *   LINE:<y_idx>:<v0>,<v1>,...,<vN>
+ *   LINE:<y_idx>:<v0>,<v1>,...,<vN>|A2:<a2_0>,...,<a2_N>|A3:<a3_0>,...,<a3_N>
  *       → y_idx 번째 라인 스캔 완료; v = Z 출력 파워 (-100 ~ +100 정수)
+ *         A2/A3 는 스캔 중 읽은 센서 raw ADC 값 (0-1023)
  *
  *   SCAN_DONE
  *       → 전체 스캔 완료
@@ -76,6 +77,15 @@ enum ScanState {
 
 static ScanState scanState = IDLE;
 
+// ── 스캔 모드 ─────────────────────────────────────────────────────────────────
+
+enum ScanMode {
+    MODE_PI,    // PI 제어 ON → Z 출력 파워 기록 (-PWR_MAX ~ +PWR_MAX)
+    MODE_RAW    // PI 제어 OFF → A1 raw ADC 기록 (0 ~ 1023)
+};
+
+static ScanMode scanMode = MODE_PI;
+
 // ── 스캔 설정 ─────────────────────────────────────────────────────────────────
 
 struct ScanConfig {
@@ -100,6 +110,8 @@ static uint32_t  retrace_start_ms = 0;
 
 // 샘플 버퍼 (Z 파워 값, -100 ~ +100)
 static int16_t scan_buf[256];
+static uint8_t scan_a2_buf[256];
+static uint8_t scan_a3_buf[256];
 
 // ── Z PI 제어 ─────────────────────────────────────────────────────────────────
 
@@ -108,7 +120,7 @@ struct PIState {
     float    Ki;
     int      setpoint;   // A1 ADC 목표값 (0-1023)
     float    integral;
-    int      last_z_power;
+    float    last_z_power;
     uint32_t last_ms;
 };
 
@@ -133,33 +145,32 @@ static void setupTimers()
 
 // ── 보이스코일 제어 ───────────────────────────────────────────────────────────
 
-// ── 최대 파워 제한 (이 값만 변경하면 전체 출력 상한이 바대로 적용됨) ───────
-static const int PWR_MAX = 20;   // 최대 파워 ±20 (%)
+static const int PWR_MAX = 100;  // 최대 파워 ±100 (%)
 
-void setCoil(char axis, int power)
+void setCoil(char axis, float power)
 {
-    power = constrain(power, -PWR_MAX, PWR_MAX);
-    bool    fwd  = (power >= 0);
-    int     absp = abs(power);
+    power = constrain(power, -(float)PWR_MAX, (float)PWR_MAX);
+    bool  fwd  = (power >= 0.0f);
+    float absp = fabsf(power);
 
     switch (axis)
     {
         case 'X': {
-            uint16_t duty = (uint16_t)map(absp, 0, PWR_MAX, 0, TIMER1_TOP);
+            uint16_t duty = (uint16_t)(absp / PWR_MAX * TIMER1_TOP + 0.5f);
             digitalWrite(X_IN1, fwd ? HIGH : LOW);
             digitalWrite(X_IN2, fwd ? LOW  : HIGH);
             OCR1A = duty;
             break;
         }
         case 'Y': {
-            uint16_t duty = (uint16_t)map(absp, 0, PWR_MAX, 0, TIMER1_TOP);
+            uint16_t duty = (uint16_t)(absp / PWR_MAX * TIMER1_TOP + 0.5f);
             digitalWrite(Y_IN3, fwd ? HIGH : LOW);
             digitalWrite(Y_IN4, fwd ? LOW  : HIGH);
             OCR1B = duty;
             break;
         }
         case 'Z': {
-            uint8_t duty = (uint8_t)map(absp, 0, PWR_MAX, 0, 255);
+            uint8_t duty = (uint8_t)(absp / PWR_MAX * 255.0f + 0.5f);
             digitalWrite(Z_IN1, fwd ? HIGH : LOW);
             digitalWrite(Z_IN2, fwd ? LOW  : HIGH);
             OCR2B = duty;
@@ -174,9 +185,11 @@ static void runPI()
 {
     uint32_t now   = millis();
     uint32_t dt_ms = now - pi.last_ms;
+    pi.last_ms = now;   // 항상 갱신 → 모드 전환 시 dt 급증 방지
+
+    if (scanMode == MODE_RAW) return;   // raw 모드: Z 제어 없음
     if (dt_ms == 0) return;
 
-    pi.last_ms = now;
     float dt   = dt_ms * 0.001f;
 
     int   a1_val = analogRead(FEEDBACK_IN);
@@ -191,8 +204,7 @@ static void runPI()
         if (pi.integral < -max_i) pi.integral = -max_i;
     }
 
-    float z_out  = pi.Kp * error + pi.Ki * pi.integral;
-    int z_power  = (int)constrain(z_out, -(float)PWR_MAX, (float)PWR_MAX);
+    float z_power = constrain(pi.Kp * error + pi.Ki * pi.integral, -(float)PWR_MAX, (float)PWR_MAX);
     setCoil('Z', z_power);
     pi.last_z_power = z_power;
 }
@@ -207,6 +219,16 @@ static void sendLine(uint16_t y_idx)
     for (uint16_t i = 0; i < cfg.n_pts; i++) {
         if (i > 0) Serial.print(',');
         Serial.print(scan_buf[i]);
+    }
+    Serial.print(F("|A2:"));
+    for (uint16_t i = 0; i < cfg.n_pts; i++) {
+        if (i > 0) Serial.print(',');
+        Serial.print(scan_a2_buf[i]);
+    }
+    Serial.print(F("|A3:"));
+    for (uint16_t i = 0; i < cfg.n_pts; i++) {
+        if (i > 0) Serial.print(',');
+        Serial.print(scan_a3_buf[i]);
     }
     Serial.println();
 }
@@ -223,12 +245,11 @@ static void runScanStateMachine()
     {
         // ── SCAN_MOVE_Y ───────────────────────────────────────────────────────
         case SCAN_MOVE_Y: {
-            int y_power;
+            float y_power;
             if (cfg.n_lines <= 1) {
-                y_power = cfg.y_min;
+                y_power = (float)cfg.y_min;
             } else {
-                y_power = (int)map((long)cur_line, 0L, (long)(cfg.n_lines - 1),
-                                   cfg.y_min, cfg.y_max);
+                y_power = cfg.y_min + (float)cur_line / (cfg.n_lines - 1) * (cfg.y_max - cfg.y_min);
             }
             setCoil('Y', y_power);
 
@@ -244,9 +265,8 @@ static void runScanStateMachine()
             uint32_t elapsed = now - line_start_ms;
 
             // X 위치 업데이트 (선형 보간)
-            int x_power = (int)map((long)elapsed, 0L, (long)cfg.line_ms,
-                                   cfg.x_min, cfg.x_max);
-            x_power = constrain(x_power, cfg.x_min, cfg.x_max);
+            float x_power = cfg.x_min + (float)elapsed / cfg.line_ms * (cfg.x_max - cfg.x_min);
+            x_power = constrain(x_power, (float)cfg.x_min, (float)cfg.x_max);
             setCoil('X', x_power);
 
             // 샘플링
@@ -254,7 +274,11 @@ static void runScanStateMachine()
             if (sample_interval == 0) sample_interval = 1;
 
             if ((now - last_sample_ms) >= sample_interval && sample_count < cfg.n_pts) {
-                scan_buf[sample_count] = (int16_t)pi.last_z_power;
+                scan_buf[sample_count] = (scanMode == MODE_RAW)
+                    ? (int16_t)analogRead(FEEDBACK_IN)
+                    : (int16_t)pi.last_z_power;
+                scan_a2_buf[sample_count] = (uint8_t)(analogRead(A2) >> 2);
+                scan_a3_buf[sample_count] = (uint8_t)(analogRead(A3) >> 2);
                 sample_count++;
                 last_sample_ms = now;
             }
@@ -262,7 +286,11 @@ static void runScanStateMachine()
             // 라인 완료
             if (elapsed >= cfg.line_ms) {
                 while (sample_count < cfg.n_pts) {
-                    scan_buf[sample_count] = (int16_t)pi.last_z_power;
+                    scan_buf[sample_count] = (scanMode == MODE_RAW)
+                        ? (int16_t)analogRead(FEEDBACK_IN)
+                        : (int16_t)pi.last_z_power;
+                    scan_a2_buf[sample_count] = (uint8_t)(analogRead(A2) >> 2);
+                    scan_a3_buf[sample_count] = (uint8_t)(analogRead(A3) >> 2);
                     sample_count++;
                 }
                 sendLine(cur_line);
@@ -278,9 +306,8 @@ static void runScanStateMachine()
             if (retrace_ms < 10) retrace_ms = 10;
 
             uint32_t elapsed = now - retrace_start_ms;
-            int x_power = (int)map((long)elapsed, 0L, (long)retrace_ms,
-                                   cfg.x_max, cfg.x_min);
-            x_power = constrain(x_power, cfg.x_min, cfg.x_max);
+            float x_power = cfg.x_max + (float)elapsed / retrace_ms * (cfg.x_min - cfg.x_max);
+            x_power = constrain(x_power, (float)cfg.x_min, (float)cfg.x_max);
             setCoil('X', x_power);
 
             if (elapsed >= retrace_ms) {
@@ -383,6 +410,25 @@ static void handleSerial()
 
     if (cmd.startsWith(F("SCAN:"))) { parseScanCmd(cmd); return; }
 
+    // ── MODE ──
+    if (cmd.startsWith(F("MODE:"))) {
+        String m = cmd.substring(5);
+        m.trim();
+        if (m.equalsIgnoreCase(F("RAW"))) {
+            scanMode = MODE_RAW;
+            setCoil('Z', 0);          // Z 출력 OFF
+            Serial.println(F("OK MODE:RAW"));
+        } else if (m.equalsIgnoreCase(F("PI"))) {
+            scanMode = MODE_PI;
+            pi.integral = 0.0f;       // 적분 리셋
+            pi.last_ms  = millis();
+            Serial.println(F("OK MODE:PI"));
+        } else {
+            Serial.println(F("ERR: MODE:RAW or MODE:PI"));
+        }
+        return;
+    }
+
     if (cmd.equalsIgnoreCase(F("STOP"))) {
         scanState = IDLE;
         setCoil('X', 0); setCoil('Y', 0); setCoil('Z', 0);
@@ -408,7 +454,7 @@ static void handleSerial()
     if (cmd.length() >= 2) {
         char axis = (char)toupper(cmd[0]);
         if (axis == 'X' || axis == 'Y' || axis == 'Z') {
-            int power = cmd.substring(1).toInt();
+            float power = cmd.substring(1).toFloat();
             setCoil(axis, power);
             Serial.print(axis); Serial.print(F(" -> "));
             Serial.print(power); Serial.println('%');
