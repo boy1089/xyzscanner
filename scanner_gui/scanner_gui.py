@@ -21,9 +21,8 @@ import queue
 import numpy as np
 import matplotlib
 matplotlib.use("TkAgg")
-import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-import matplotlib.colorbar
 import serial
 import serial.tools.list_ports
 import time
@@ -245,8 +244,9 @@ class MainApp(tk.Tk):
 
     # ── 이미지 패널 ───────────────────────────────────────────────────────────
     def _build_image_panel(self, parent) -> None:
-        self._fig, axes = plt.subplots(1, 3, figsize=(13, 4), dpi=100)
+        self._fig = Figure(figsize=(13, 4), dpi=100)
         self._fig.subplots_adjust(left=0.05, right=0.98, top=0.92, bottom=0.12, wspace=0.35)
+        axes = self._fig.subplots(1, 3)
         self._scan_ax, self._a2_ax, self._a3_ax = axes
 
         blank = np.full((128, 128), np.nan)
