@@ -63,6 +63,8 @@ static const uint8_t Z_IN1  = 7;
 static const uint8_t Z_IN2  = 8;
 
 static const uint8_t FEEDBACK_IN = A1;   // Z PI 피드백 (광전류)
+static const uint8_t XY_X_IN    = A2;   // X 센서 아날로그 입력
+static const uint8_t XY_Y_IN    = A3;   // Y 센서 아날로그 입력
 static const uint16_t TIMER1_TOP = 639;  // → 25 kHz
 
 // ── 상태 열거형 ───────────────────────────────────────────────────────────────
@@ -497,5 +499,16 @@ void loop()
 
     if (scanState != IDLE) {
         runScanStateMachine();
+    }
+
+    // XY 센서 시그널 출력 (A2/A3), 50ms 간격
+    static uint32_t last_xy_ms = 0;
+    uint32_t now_xy = millis();
+    if (now_xy - last_xy_ms >= 50) {
+        last_xy_ms = now_xy;
+        Serial.print(F("XY="));
+        Serial.print(analogRead(XY_X_IN));
+        Serial.print(',');
+        Serial.println(analogRead(XY_Y_IN));
     }
 }
