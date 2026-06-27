@@ -24,6 +24,7 @@ matplotlib.use("TkAgg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import matplotlib.colorbar
+from matplotlib.gridspec import GridSpec
 import serial
 import serial.tools.list_ports
 import time
@@ -108,6 +109,8 @@ class MainApp(tk.Tk):
         self._serial = SerialManager(self._rx_q)
 
         self._image_data:  np.ndarray | None = None
+        self._a2_data:   np.ndarray | None = None
+        self._a3_data:   np.ndarray | None = None
         self._n_pts:   int = 128
         self._n_lines: int = 128
 
@@ -241,21 +244,69 @@ class MainApp(tk.Tk):
 
     # ── 이미지 패널 ───────────────────────────────────────────────────────────
     def _build_image_panel(self, parent) -> None:
-        self._fig, self._ax = plt.subplots(figsize=(5, 5), dpi=100)
-        self._fig.subplots_adjust(left=0.1, right=0.88, top=0.95, bottom=0.08)
+        self._fig = plt.figure(figsize=(15, 8), dpi=100)
+        gs = GridSpec(2, 3, figure=self._fig,
+                      left=0.06, right=0.97, top=0.95, bottom=0.08,
+                      hspace=0.50, wspace=0.42)
 
-        # 빈 초기 이미지
+        self._ax        = self._fig.add_subplot(gs[0, 0])   # Z image
+        self._ax_a2_img = self._fig.add_subplot(gs[0, 1])   # A2 image
+        self._ax_a3_img = self._fig.add_subplot(gs[0, 2])   # A3 image
+        self._ax_a2_ts  = self._fig.add_subplot(gs[1, 0:2]) # A2 time series
+        self._ax_a3_ts  = self._fig.add_subplot(gs[1, 2])   # A3 time series
+
         blank = np.full((128, 128), np.nan)
+
+        # ── Z image ──────────────────────────────────────────────────────────
         self._im = self._ax.imshow(
             blank, origin='upper', aspect='auto',
-            cmap='hot', vmin=-100, vmax=100,
-            interpolation='nearest'
-        )
+            cmap='hot', vmin=-100, vmax=100, interpolation='nearest')
         self._cbar = self._fig.colorbar(self._im, ax=self._ax, fraction=0.046, pad=0.04)
         self._cbar.set_label("Z power (%)")
         self._ax.set_xlabel("X (pts)")
         self._ax.set_ylabel("Y (line)")
-        self._ax.set_title("Topography")
+        self._ax.set_title("Z Topography")
+
+        # ── A2 image ─────────────────────────────────────────────────────────
+        self._im_a2 = self._ax_a2_img.imshow(
+            blank, origin='upper', aspect='auto',
+            cmap='viridis', vmin=0, vmax=1023, interpolation='nearest')
+        self._cbar_a2 = self._fig.colorbar(self._im_a2, ax=self._ax_a2_img,
+                                            fraction=0.046, pad=0.04)
+        self._cbar_a2.set_label("A2 (ADC)")
+        self._ax_a2_img.set_xlabel("X (pts)")
+        self._ax_a2_img.set_ylabel("Y (line)")
+        self._ax_a2_img.set_title("A2 – X Sensor (2D)")
+
+        # ── A3 image ─────────────────────────────────────────────────────────
+        self._im_a3 = self._ax_a3_img.imshow(
+            blank, origin='upper', aspect='auto',
+            cmap='viridis', vmin=0, vmax=1023, interpolation='nearest')
+        self._cbar_a3 = self._fig.colorbar(self._im_a3, ax=self._ax_a3_img,
+                                            fraction=0.046, pad=0.04)
+        self._cbar_a3.set_label("A3 (ADC)")
+        self._ax_a3_img.set_xlabel("X (pts)")
+        self._ax_a3_img.set_ylabel("Y (line)")
+        self._ax_a3_img.set_title("A3 – Y Sensor (2D)")
+
+        # ── A2 time series ───────────────────────────────────────────────────
+        x0 = np.arange(128)
+        (self._line_a2,) = self._ax_a2_ts.plot(x0, np.zeros(128),
+                                                 color='tab:blue', lw=0.9)
+        self._ax_a2_ts.set_xlim(0, 127)
+        self._ax_a2_ts.set_ylim(0, 1023)
+        self._ax_a2_ts.set_xlabel("Point index")
+        self._ax_a2_ts.set_ylabel("ADC")
+        self._ax_a2_ts.set_title("A2 – X Sensor (latest line)")
+
+        # ── A3 time series ───────────────────────────────────────────────────
+        (self._line_a3,) = self._ax_a3_ts.plot(x0, np.zeros(128),
+                                                 color='tab:orange', lw=0.9)
+        self._ax_a3_ts.set_xlim(0, 127)
+        self._ax_a3_ts.set_ylim(0, 1023)
+        self._ax_a3_ts.set_xlabel("Point index")
+        self._ax_a3_ts.set_ylabel("ADC")
+        self._ax_a3_ts.set_title("A3 – Y Sensor (latest line)")
 
         self._canvas = FigureCanvasTkAgg(self._fig, master=parent)
         self._canvas.get_tk_widget().grid(row=0, column=0, sticky='nsew')
@@ -335,9 +386,28 @@ class MainApp(tk.Tk):
         self._n_lines = n_ln
 
         # 이미지 버퍼 초기화
+        ext = [-0.5, n_pts - 0.5, n_ln - 0.5, -0.5]
         self._image_data = np.full((n_ln, n_pts), np.nan)
         self._im.set_data(self._image_data)
-        self._im.set_extent([-0.5, n_pts - 0.5, n_ln - 0.5, -0.5])
+        self._im.set_extent(ext)
+
+        self._a2_data = np.full((n_ln, n_pts), np.nan)
+        self._im_a2.set_data(self._a2_data)
+        self._im_a2.set_extent(ext)
+
+        self._a3_data = np.full((n_ln, n_pts), np.nan)
+        self._im_a3.set_data(self._a3_data)
+        self._im_a3.set_extent(ext)
+
+        x0 = np.arange(n_pts)
+        self._line_a2.set_xdata(x0)
+        self._line_a2.set_ydata(np.zeros(n_pts))
+        self._ax_a2_ts.set_xlim(0, n_pts - 1)
+        self._ax_a2_ts.set_ylim(0, 1023)
+        self._line_a3.set_xdata(x0)
+        self._line_a3.set_ydata(np.zeros(n_pts))
+        self._ax_a3_ts.set_xlim(0, n_pts - 1)
+        self._ax_a3_ts.set_ylim(0, 1023)
         self._canvas.draw_idle()
 
         # 모드 먼저 전송 후 스캔 시작
@@ -404,12 +474,20 @@ class MainApp(tk.Tk):
 
     # ── LINE 데이터 처리 ──────────────────────────────────────────────────────
     def _process_line(self, msg: str) -> None:
-        # 형식: LINE:<y_idx>:<v0>,<v1>,...
+        # 형식: LINE:<y_idx>:<v0>,<v1>,...[|A2:<a2_0>,...][|A3:<a3_0>,...]
         try:
-            _, rest  = msg.split(':', 1)
-            y_str, vals_str = rest.split(':', 1)
+            _, rest = msg.split(':', 1)
+            y_str, rest2 = rest.split(':', 1)
             y_idx = int(y_str)
-            vals  = np.array([int(v) for v in vals_str.split(',')], dtype=np.float32)
+            parts = rest2.split('|')
+            vals = np.array([int(v) for v in parts[0].split(',')], dtype=np.float32)
+            a2_vals: np.ndarray | None = None
+            a3_vals: np.ndarray | None = None
+            for part in parts[1:]:
+                if part.startswith('A2:'):
+                    a2_vals = np.array([int(v) for v in part[3:].split(',')], dtype=np.float32)
+                elif part.startswith('A3:'):
+                    a3_vals = np.array([int(v) for v in part[3:].split(',')], dtype=np.float32)
         except (ValueError, IndexError):
             return
 
@@ -422,21 +500,43 @@ class MainApp(tk.Tk):
         if y_idx == 0:
             return
 
-        # n_pts 크기에 맞게 자르거나 패딩
-        n = min(len(vals), self._n_pts)
-        self._image_data[y_idx, :n] = vals[:n]
+        def _update_im(im, data, arr, n_pts):
+            """배열에 새 라인을 기록하고 clim·data 를 갱신한다."""
+            n = min(len(arr), n_pts)
+            data[y_idx, :n] = arr[:n]
+            valid = data[~np.isnan(data)]
+            if valid.size > 0:
+                lo, hi = valid.min(), valid.max()
+                if lo == hi:
+                    lo -= 1; hi += 1
+                im.set_clim(lo, hi)
+            im.set_data(data)
 
-        # 이미지 업데이트
-        valid = self._image_data[~np.isnan(self._image_data)]
-        if valid.size > 0:
-            vmin, vmax = valid.min(), valid.max()
-            if vmin == vmax:
-                vmin -= 1; vmax += 1
-            self._im.set_clim(vmin, vmax)
+        _update_im(self._im, self._image_data, vals, self._n_pts)
 
-        self._im.set_data(self._image_data)
+        if a2_vals is not None and self._a2_data is not None:
+            _update_im(self._im_a2, self._a2_data, a2_vals, self._n_pts)
+            n2 = min(len(a2_vals), self._n_pts)
+            self._line_a2.set_xdata(np.arange(n2))
+            self._line_a2.set_ydata(a2_vals[:n2])
+            self._ax_a2_ts.set_xlim(0, max(n2 - 1, 1))
+            lo2, hi2 = a2_vals[:n2].min(), a2_vals[:n2].max()
+            if lo2 == hi2:
+                lo2 -= 1; hi2 += 1
+            self._ax_a2_ts.set_ylim(lo2 - 5, hi2 + 5)
+
+        if a3_vals is not None and self._a3_data is not None:
+            _update_im(self._im_a3, self._a3_data, a3_vals, self._n_pts)
+            n3 = min(len(a3_vals), self._n_pts)
+            self._line_a3.set_xdata(np.arange(n3))
+            self._line_a3.set_ydata(a3_vals[:n3])
+            self._ax_a3_ts.set_xlim(0, max(n3 - 1, 1))
+            lo3, hi3 = a3_vals[:n3].min(), a3_vals[:n3].max()
+            if lo3 == hi3:
+                lo3 -= 1; hi3 += 1
+            self._ax_a3_ts.set_ylim(lo3 - 5, hi3 + 5)
+
         self._canvas.draw_idle()
-
         self._progress_var.set(f"{y_idx + 1} / {self._n_lines} lines")
 
     # ── 상태 표시 ─────────────────────────────────────────────────────────────
